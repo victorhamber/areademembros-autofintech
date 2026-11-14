@@ -10,6 +10,7 @@ import { Showcase } from './pages/Showcase'
 import { Courses } from './pages/Courses'
 import { Library } from './pages/Library'
 import { InstallPrompt } from './components/InstallPrompt'
+import { SHOW_MEMBER_MANAGEMENT } from './i18n/featureFlags'
 import { useLanguage } from './i18n/useLanguage'
 import { t } from './i18n/translations'
 import type { Lang } from './i18n/translations'
@@ -30,7 +31,8 @@ import './App.css'
 type MemberTab = 'home' | 'courses' | 'downloads' | 'validation' | 'ranking' | 'management' | 'profile'
 
 const MEMBER_TAB_KEY = MEMBER_TAB_STORAGE_KEY
-const MEMBER_TABS: MemberTab[] = ['home', 'courses', 'downloads', 'validation', 'ranking', 'management', 'profile']
+const MEMBER_TABS: MemberTab[] = ['home', 'courses', 'downloads', 'validation', 'ranking', 'profile']
+if (SHOW_MEMBER_MANAGEMENT) MEMBER_TABS.push('management')
 
 const SHOW_RANKING = false
 
@@ -152,6 +154,7 @@ function App() {
   const profileLoadedRef = useRef(false)
   const sessionAlertShownRef = useRef(false)
   const setActiveTab = (tab: MemberTab) => {
+    if (!MEMBER_TABS.includes(tab)) return
     setActiveTabState(tab)
     sessionStorage.setItem(MEMBER_TAB_KEY, tab)
     clearMemberTabNavigationFromUrl()
@@ -350,7 +353,7 @@ function App() {
     { tab: 'courses', Icon: GraduationCap, label: tr.nav_courses },
     { tab: 'downloads', Icon: Download, label: tr.nav_downloads },
     { tab: 'validation', Icon: ShieldCheck, label: tr.nav_validation },
-    { tab: 'management', Icon: LineChart, label: tr.nav_management },
+    ...(SHOW_MEMBER_MANAGEMENT ? [{ tab: 'management' as const, Icon: LineChart, label: tr.nav_management }] : []),
     ...(SHOW_RANKING ? [{ tab: 'ranking' as const, Icon: Trophy, label: tr.nav_ranking }] : []),
     { tab: 'profile', Icon: UserIcon, label: tr.nav_profile },
   ]
@@ -477,7 +480,7 @@ function App() {
                   <ValidationPanel userId={userId} lang={lang} userEmail={userEmail} authHeaders={authHeaders} />
                 </div>
               )}
-              {mountedTabs.has('management') && userId && (
+              {SHOW_MEMBER_MANAGEMENT && mountedTabs.has('management') && userId && (
                 <div className="member-tab-panel" hidden={activeTab !== 'management'}>
                   <Management lang={lang} authHeaders={authHeaders} />
                 </div>
