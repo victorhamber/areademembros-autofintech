@@ -2731,7 +2731,7 @@ export const Admin: React.FC = () => {
     },
     oraculoIntelligence: {
       title: 'Inteligência Oráculo',
-      subtitle: 'Análise das simulações do Especialista neste servidor.',
+      subtitle: 'Históricos por estratégia neste servidor.',
     },
     oraculoBell: {
       title: 'Sininho Oráculo',
