@@ -414,3 +414,10 @@ model OraculoSupportCursor {
   id       Int @id
   nextSide Int @default(0)
 }
+
+model OraculoStudy {
+  id String @id
+  provider String
+  payload Json
+  @@index([provider, id])
+}
