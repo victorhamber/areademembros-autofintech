@@ -369,6 +369,8 @@ model OraculoNotification {
   title     String
   body      String
   url       String   @default("")
+  provider   String   @default("autofintech")
+  buttonText String  @default("")
   mediaUrl  String   @default("")
   popup     Boolean  @default(true)
   silent    Boolean  @default(false)
@@ -411,4 +413,11 @@ model OraculoSupportVisit {
 model OraculoSupportCursor {
   id       Int @id
   nextSide Int @default(0)
+}
+
+model OraculoStudy {
+  id String @id
+  provider String
+  payload Json
+  @@index([provider, id])
 }
