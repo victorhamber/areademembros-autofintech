@@ -1,5 +1,23 @@
+import type { PrismaClient } from '@prisma/client'
+import { createCipheriv, createDecipheriv, createHmac } from 'node:crypto'
+
+const lifetime=30*86400000
+function keyFor(id:string){
+  return createHmac('sha256',process.env.JWT_SECRET!.trim()).update('live-pairing-v1:'+id).digest()
+}
+function seal(id:string,value:unknown){
+  const iv=randomBytes(12),cipher=createCipheriv('aes-256-gcm',keyFor(id),iv)
+  return Buffer.concat([iv,cipher.update(JSON.stringify(value)),cipher.final(),cipher.getAuthTag()]).toString('base64')
+}
+function openBinding(id:string,value:string){
+  const bytes=Buffer.from(value,'base64')
+  const cipher=createDecipheriv('aes-256-gcm',keyFor(id),bytes.subarray(0,12))
+  cipher.setAuthTag(bytes.subarray(-16))
+  return JSON.parse(Buffer.concat([cipher.update(bytes.subarray(12,-16)),cipher.final()]).toString())
+}
+import { vapid, publicKey, subscribe, dispatch, type Channel } from './oraclePush.js'
 import type { Application } from 'express'
-import { randomBytes, createHash } from 'node:crypto'
+import { randomBytes, randomInt, createHash } from 'node:crypto'
 import { resolveUserId, resolveUserEmail } from '../auth/resolveUser.js'
 import { checkRateLimit } from '../lib/rateLimitMem.js'
 
@@ -20,37 +38,78 @@ function snapshot(b:any) {
   return {balance,equity,gain,loss,orders,total,currency,running,paused,goals,positions}
 }
 const hash=(v:string)=>createHash('sha256').update(v).digest('hex')
-type Session={email:string,key:string,expires:number,claimed:boolean,pending:boolean,updated:number,data:ReturnType<typeof snapshot>}
-export function registerOracleLive(app: Application){
+type Session={channel:Channel,email:string,key:string,expires:number,claimed:boolean,pending:boolean,updated:number,data:ReturnType<typeof snapshot>}
+export function registerOracleLive(app: Application,deliver?:typeof import('web-push').sendNotification,db?:PrismaClient){
   const sessions=new Map<string,Session>()
   const keys=new Map<string,string>()
+  // Somente a credencial protegida é persistida. Dados da conta ficam em memória.
+  let initialized:Promise<void>|undefined
+  async function load(){
+    if(!db)return
+    await db.oraclePairing.deleteMany({where:{expires:{lte:new Date()}}})
+    const rows=await db.oraclePairing.findMany({where:{expires:{gt:new Date()}}})
+    for(const row of rows){
+      const id=row.userId
+      let saved
+      try{saved=openBinding(id,row.binding)}catch{continue}
+      sessions.set(id,{channel:{sub:subscribe(saved.sub)??undefined,signing:saved.signing,seen:new Set()},email:saved.email,key:row.digest,claimed:true,
+        pending:false,updated:0,data:null,expires:row.expires.getTime()})
+      keys.set(row.digest,id)
+    }
+  }
+  if(db)app.use(['/api/me/oraculo/live','/api/oraculo/live'],async (_req,res,next)=>{
+    if(!process.env.JWT_SECRET?.trim())return res.sendStatus(503)
+    try{await (initialized??=load())}
+    catch{initialized=undefined;return res.sendStatus(503)}
+    next()
+  })
+  async function revoke(id:string){
+    clear(id)
+    await db?.oraclePairing.deleteMany({where:{userId:id}})
+  }
   function clear(id:string){
     const s=sessions.get(id)
-    if(s)keys.delete(s.key)
+    if(s){delete s.channel.sub;keys.delete(s.key)}
     sessions.delete(id)
   }
   function lookup(id:string){
     const s=sessions.get(id)
-    if(s && s.expires>Date.now())return s
+    if(s && s.expires>Date.now()){
+      if(s.data && Date.now()-s.updated>120000)s.data=null
+      return s
+    }
     clear(id)
     return undefined
   }
   setInterval(()=>{for(const id of sessions.keys())lookup(id)},30000).unref()
-  app.all(['/api/me/oraculo/live','/api/me/oraculo/live/:action'],(req,res)=>{
+  if(db)setInterval(()=>{void db.oraclePairing.deleteMany({where:{expires:{lte:new Date()}}}).catch(()=>{})},3600000).unref()
+  app.all(['/api/me/oraculo/live','/api/me/oraculo/live/:action'],async (req,res)=>{
     res.set('Cache-Control','no-store')
     if(!process.env.JWT_SECRET?.trim())return res.sendStatus(503)
     const id=resolveUserId(req), email=resolveUserEmail(req)?.trim().toLowerCase()
     if(!id||!email)return res.sendStatus(401)
     if(!checkRateLimit('oracle-member:'+id,60,60000))return res.sendStatus(429)
     const s=lookup(id)
-    if(req.method==='GET')return res.json({linked:!!s?.claimed,pending:!!s?.pending,data:s?.data??null,age:s?.updated?Date.now()-s.updated:null})
-    if(req.method==='DELETE'){clear(id);return res.json({ok:true})}
+    if(req.method==='GET')return res.json({publicKey,alerts:!!s?.channel.sub,failed:!!s?.channel.error,linked:!!s?.claimed,pending:!!s?.pending,data:s?.data??null,age:s?.updated?Date.now()-s.updated:null})
+    if(req.method==='DELETE'){await revoke(id);return res.json({ok:true})}
     if(req.method!=='POST')return res.sendStatus(405)
     if(req.path.endsWith('/pair')){
       if(s?.pending)return res.sendStatus(409)
-      clear(id)
-      const code=randomBytes(16).toString('hex'),key=hash(code)
-      sessions.set(id,{key,email,expires:Date.now()+300000,claimed:false,pending:false,updated:0,data:null})
+      if(!checkRateLimit('pair-issue:'+id,5,300000))return res.sendStatus(429)
+      const sub=subscribe(req.body?.subscription)
+      if(!sub)return res.sendStatus(400)
+      let code='',key=''
+      for(let i=0;i<20;i++){
+        code=String(randomInt(1000000)).padStart(6,'0')
+        key=hash(code)
+        if(!keys.has(key))break
+      }
+      if(keys.has(key))return res.sendStatus(503)
+      await revoke(id)
+      for(const [owner,other] of sessions){
+        if(other.channel.sub?.endpoint===sub.endpoint)await revoke(owner)
+      }
+      sessions.set(id,{channel:{sub,signing:vapid,seen:new Set()},key,email,expires:Date.now()+300000,claimed:false,pending:false,updated:0,data:null})
       keys.set(key,id)
       return res.json({code})
     }
@@ -58,28 +117,53 @@ export function registerOracleLive(app: Application){
     s.pending=!s.data.paused
     return res.json({ok:true})
   })
-  app.post('/api/oraculo/live/:action',(req,res)=>{
+  app.post('/api/oraculo/live/:action',async (req,res)=>{
     res.set('Cache-Control','no-store')
-    const token=req.headers.authorization?.match(/^Bearer ([a-f0-9]{32,64})$/)?.[1]
-    const id=token && keys.get(hash(token)),s=id?lookup(id):undefined
-    if(!s||!id)return res.sendStatus(401)
+    const claim=req.params.action==='claim'
+    const token=req.headers.authorization?.match(/^Bearer ([0-9]{6}|[a-f0-9]{64})$/)?.[1]
+    if(!token||token.length!==(claim?6:64))return res.sendStatus(401)
+    const email=typeof req.body?.email==='string'?req.body.email.trim().toLowerCase():''
+    if(claim){
+      if(!email||email.length>320)return res.sendStatus(401)
+      if(!checkRateLimit('claim-ip:'+req.ip,60,300000)||
+         !checkRateLimit('claim-email:'+hash(email),8,300000))return res.sendStatus(429)
+    }
+    const id=keys.get(hash(token)),s=id?lookup(id):undefined
+    if(!s||!id||(claim&&(s.claimed||email!==s.email)))return res.sendStatus(401)
     if(!checkRateLimit('oracle-device:'+id,40,60000))return res.sendStatus(429)
-    if(req.params.action==='claim'&&!s.claimed&&typeof req.body?.email==='string'&&req.body.email.trim().toLowerCase()===s.email){
+    if(claim){
       keys.delete(s.key)
       const secret=randomBytes(32).toString('hex')
       s.key=hash(secret)
-      keys.set(s.key,id)
+      s.expires=Date.now()+lifetime
+      const digest=s.key
+      if(db){
+        const binding=seal(id,{sub:s.channel.sub,signing:s.channel.signing,email:s.email})
+        await db.oraclePairing.create({data:{userId:id,digest,binding,expires:new Date(s.expires)}})
+        if(sessions.get(id)!==s){
+          await db.oraclePairing.deleteMany({where:{digest}})
+          return res.sendStatus(409)
+        }
+      }
+      keys.set(digest,id)
       s.claimed=true
-      s.expires=Date.now()+120000
-      return res.json({token:secret})
+      return res.json({token:secret,push:true})
     }
     if(req.params.action!=='update'||!s.claimed)return res.sendStatus(403)
     const data=snapshot(req.body)
     if(!data)return res.sendStatus(400)
     s.updated=Date.now()
     s.data=data
-    s.expires=s.updated+120000
+    if(s.expires-s.updated<lifetime-3600000){
+      const expires=s.updated+lifetime
+      if(db){
+        const result=await db.oraclePairing.updateMany({where:{userId:id,digest:s.key},data:{expires:new Date(expires)}})
+        if(!result.count||sessions.get(id)!==s){if(sessions.get(id)===s)clear(id);return res.sendStatus(401)}
+      }
+      s.expires=expires
+    }
     if(data.paused)s.pending=false
-    return res.json({pause:s.pending})
+    dispatch(s.channel,req.body.closures,deliver)
+    return res.json({pause:s.pending,push:!!s.channel.sub})
   })
 }
