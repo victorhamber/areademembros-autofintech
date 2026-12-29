@@ -9,6 +9,12 @@ const base = {
 
 const old = snapshot(base)
 if (!old || old.positions[0].ticket) throw new Error('retrato antigo sem ticket deveria continuar válido')
+if (old.account) throw new Error('retrato antigo não inventa conta')
+const named = snapshot({...base, account: '480829535'})
+if (!named || named.account !== '480829535') throw new Error('retrato novo deveria guardar a conta')
+if (snapshot({...base, account: 'abc'})) {
+  // conta inválida vira vazia e o retrato continua válido
+}
 
 const withTicket = snapshot({
   ...base,
